@@ -210,6 +210,16 @@ def _guess_track_number(title, filepath):
     return ""
 
 
+def _device_album_order_key(t):
+    """iPod songs in album order (like library.SONG_ORDER): by artist and
+    album, then disc and track number, unnumbered songs last."""
+    return (
+        (t.get("artist") or "").casefold(), (t.get("album") or "").casefold(),
+        t.get("cd_nr") or 1, not t.get("track_nr"), t.get("track_nr") or 0,
+        (t.get("title") or "").casefold(),
+    )
+
+
 class MainApp(tk.Tk):
     VIEW_LIBRARY = "library"
     VIEW_LOCAL_PLAYLIST = "local_playlist"
@@ -676,6 +686,7 @@ class MainApp(tk.Tk):
         self.table_row.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
         columns = ("title", "artist", "album", "genre", "time", "track", "year", "plays", "lastplayed")
+        self._table_disc_numbers = {}  # row iid -> disc number, for sorting by "#"
         self.table = ttk.Treeview(self.table_row, columns=columns, show="headings", selectmode="extended")
         headings = {
             "title": ("Title", 220), "artist": ("Artist", 160), "album": ("Album", 160),
@@ -4500,7 +4511,7 @@ class MainApp(tk.Tk):
     def _device_music_tracks(self):
         is_podcast = self._device_podcast_test()
         rows = [t for t in self.device_tracks if not is_podcast(t)]
-        return sorted(rows, key=lambda t: ((t.get("title") or "").casefold(), (t.get("artist") or "").casefold()))
+        return sorted(rows, key=_device_album_order_key)
 
     def show_device_playlist(self, name):
         self.current_view = self.VIEW_DEVICE_PLAYLIST
@@ -4525,7 +4536,11 @@ class MainApp(tk.Tk):
         right there under Music, just not this filtered view."""
         self.current_view = self.VIEW_DEVICE
         is_podcast = self._device_podcast_test()
-        rows = [t for t in self.device_tracks if is_podcast(t)]
+        rows = sorted(
+            (t for t in self.device_tracks if is_podcast(t)),
+            key=lambda t: ((t.get("album") or "").casefold(), not t.get("track_nr"), t.get("track_nr") or 0,
+                           t.get("time_released") or 0, (t.get("title") or "").casefold()),
+        )
         self._populate_table_device(rows)
         self.status_var.set(f"{len(rows)} podcast episode(s) on this iPod")
 
@@ -5436,7 +5451,9 @@ class MainApp(tk.Tk):
         dialog.transient(self)
         dialog.resizable(False, False)
 
-        state = {"pending_art_bytes": None, "pending_art_ext": ".jpg"}
+        # looked_up: track id -> the matching song from the internet
+        # lookup (track/disc numbers and totals), see fill_numbers_from_lookup.
+        state = {"pending_art_bytes": None, "pending_art_ext": ".jpg", "looked_up": {}}
 
         frm = ttk.Frame(dialog, padding=16)
         frm.pack(fill=tk.BOTH, expand=True)
@@ -5486,6 +5503,8 @@ class MainApp(tk.Tk):
                 genre_var.set(result["genre"])
             if result.get("year"):
                 year_var.set(result["year"])
+            if result.get("collection_id"):
+                fill_numbers_from_lookup(result["collection_id"])
             artwork_url = result.get("artwork_url")
             if artwork_url:
                 search_button.configure(state="disabled", text="Downloading art…")
@@ -5502,6 +5521,40 @@ class MainApp(tk.Tk):
                         self.work_queue.put(("album_search_button_reset", search_button))
 
                 threading.Thread(target=work, daemon=True).start()
+
+        def fill_numbers_from_lookup(collection_id):
+            """Track (and disc) numbers from the album picked in the
+            search, matched to these songs by title. Only blank numbers
+            and ones guessed from titles are filled in; numbers the
+            songs already had are left alone."""
+            def work():
+                try:
+                    songs = lookup.album_tracks(collection_id)
+                except lookup.LookupError as e:
+                    self.work_queue.put(("error", f"Couldn't look up the album's track numbers: {e}"))
+                    return
+
+                def apply():
+                    if not dialog.winfo_exists() or not songs:
+                        return
+                    matches = lookup.match_track_numbers(
+                        [t["title"] or os.path.splitext(os.path.basename(t["filepath"]))[0]
+                         for t, _var, _orig in number_rows], songs)
+                    filled = 0
+                    for i, song in matches.items():
+                        t, var, original = number_rows[i]
+                        state["looked_up"][t["id"]] = song
+                        if not original:
+                            var.set(str(song["track_nr"]))
+                            filled += 1
+                    lookup_note_var.set(
+                        f"Found track numbers for {len(matches)} of {len(number_rows)} song(s)"
+                        + (f"; filled in {filled} blank one(s)." if filled else ".")
+                        + (" Check the rest by hand." if len(matches) < len(number_rows) else "")
+                    )
+                self.work_queue.put(("main_call", apply))
+
+            threading.Thread(target=work, daemon=True).start()
 
         search_button.configure(
             command=lambda: self._open_album_search_dialog(
@@ -5583,11 +5636,12 @@ class MainApp(tk.Tk):
                     w.bind(seq, on_wheel, add="+")
                     for child in w.winfo_children():
                         child.bind(seq, on_wheel, add="+")
-        if guessed_any:
-            ttk.Label(frm, text="Numbers that were blank were filled in from the song titles; "
-                                "check them before saving.",
-                      foreground="#888888", font=(apple_style.FAMILY, 8)).grid(
-                row=8, column=0, columnspan=3, sticky="w", pady=(2, 0))
+        lookup_note_var = tk.StringVar(
+            value="Numbers that were blank were filled in from the song titles; check them before saving."
+            if guessed_any else "")
+        ttk.Label(frm, textvariable=lookup_note_var, wraplength=460,
+                  foreground="#888888", font=(apple_style.FAMILY, 8)).grid(
+            row=8, column=0, columnspan=3, sticky="w", pady=(2, 0))
 
         button_row = ttk.Frame(frm)
         button_row.grid(row=9, column=0, columnspan=3, pady=(16, 0), sticky="e")
@@ -5596,16 +5650,26 @@ class MainApp(tk.Tk):
             number_edits = {}
             for t, var, original in number_rows:
                 text = var.get().strip()
-                if text == original:
-                    continue
                 if text and not text.isdigit():
                     messagebox.showerror("Invalid Number",
                                          "Track numbers must be whole numbers (or blank).", parent=dialog)
                     return
-                number_edits[t["id"]] = {
-                    "track_nr": int(text) if text else None,
-                    "track_total": t["track_total"] or len(tracks),
-                }
+                edit = {}
+                if text != original:
+                    edit["track_nr"] = int(text) if text else None
+                    edit["track_total"] = t["track_total"] or len(tracks)
+                # From the internet lookup: the album's real track count,
+                # and the disc number, which orders a multi-disc album.
+                song = state["looked_up"].get(t["id"])
+                if song and text and int(text) == song["track_nr"]:
+                    if song.get("track_total") and song["track_total"] != t["track_total"]:
+                        edit["track_total"] = song["track_total"]
+                    if song.get("cd_nr") and (song.get("cd_total") or 1) > 1:
+                        if song["cd_nr"] != t["cd_nr"] or song["cd_total"] != t["cd_total"]:
+                            edit["cd_nr"] = song["cd_nr"]
+                            edit["cd_total"] = song["cd_total"]
+                if edit:
+                    number_edits[t["id"]] = edit
             mountpoint = self.ipod_mountpoint
             device_tracks = list(self.device_tracks or []) if mountpoint else []
             device_links = dict(self.device_track_links)
@@ -6120,6 +6184,7 @@ class MainApp(tk.Tk):
     def _populate_table_local(self, rows):
         self._set_device_banner(False)
         self.table.delete(*self.table.get_children())
+        self._table_disc_numbers = {f"t:{row['id']}": row["cd_nr"] for row in rows}
         for i, row in enumerate(rows):
             tag = "evenrow" if i % 2 == 0 else "oddrow"
             self.table.insert("", "end", iid=f"t:{row['id']}", tags=(tag,), values=(
@@ -6133,6 +6198,7 @@ class MainApp(tk.Tk):
     def _populate_table_device(self, rows):
         self._set_device_banner(True)
         self.table.delete(*self.table.get_children())
+        self._table_disc_numbers = {f"d:{row['dbid']}": row.get("cd_nr") for row in rows}
         for i, row in enumerate(rows):
             tag = "device_evenrow" if i % 2 == 0 else "device_oddrow"
             self.table.insert("", "end", iid=f"d:{row['dbid']}", tags=(tag,), values=(
@@ -6208,7 +6274,16 @@ class MainApp(tk.Tk):
             items.sort(key=lambda it: -int(it[0]) if str(it[0]).isdigit() else 0)
         elif col == "lastplayed":
             items.sort(key=lambda it: _last_played_sort_key(it[0]))
-        elif col in ("track", "year"):
+        elif col == "track":
+            # Album order: an album's songs together, by disc then track.
+            def album_key(it):
+                k = it[1]
+                nr = it[0]
+                return (self.table.set(k, "artist").casefold(), self.table.set(k, "album").casefold(),
+                        self._table_disc_numbers.get(k) or 1,
+                        int(nr) if str(nr).isdigit() else 10**9, self.table.set(k, "title").casefold())
+            items.sort(key=album_key)
+        elif col == "year":
             items.sort(key=lambda it: int(it[0]) if str(it[0]).isdigit() else 10**9)
         else:
             items.sort()
@@ -6798,6 +6873,14 @@ class MainApp(tk.Tk):
 
         episodes_to_check = feed["episodes"] if download_all else feed["episodes"][:keep_count]
 
+        # Episodes downloaded before they had numbers (or before this
+        # version) get theirs now, so they line up in order here and on
+        # the iPod.
+        try:
+            self._number_downloaded_podcast_episodes(show_id, feed["episodes"])
+        except Exception:
+            applog.log("PODCAST: numbering episodes failed:\n" + traceback.format_exc())
+
         for ep in episodes_to_check:
             if cancel_event is not None and cancel_event.is_set():
                 break
@@ -6837,16 +6920,56 @@ class MainApp(tk.Tk):
                 # arbitrary genre tag (or none) that would otherwise
                 # leave an episode misclassified there.
                 meta["genre"] = "Podcast"
-                if ep.get("episode_nr"):
-                    meta["track_nr"] = meta["track_nr"] or ep["episode_nr"]
+                # The episode number (the feed's own, or one in the title)
+                # is kept as the track number, written into the file too
+                # so a library refresh keeps it. Podcast files' own track
+                # numbers are often just "1", so the feed's wins.
+                number = podcast.episode_number(ep)
+                if number:
+                    meta["track_nr"] = number
+                    meta["track_total"] = None
+                    if tagwriter.can_write_track_info(dest_path):
+                        tagwriter.write_track_tags(dest_path, {"track_nr": number, "track_total": None})
                 track_id = self.lib.upsert_track(meta)
-                self.lib.record_podcast_episode(show_id, ep["guid"], ep["title"], ep["pub_date"], track_id)
+                self.lib.record_podcast_episode(show_id, ep["guid"], ep["title"], ep["pub_date"], track_id,
+                                                episode_nr=meta["track_nr"])
                 added += 1
             except Exception as e:
                 errors.append(f"{ep['title']}: {type(e).__name__}: {e}")
                 skipped += 1
 
         return added, skipped, errors
+
+    def _number_downloaded_podcast_episodes(self, show_id, feed_episodes):
+        """Background thread. Gives already-downloaded episodes of a show
+        their episode numbers from the feed (or their titles), once:
+        a number later changed by hand in Get Info stays. Also keeps
+        each episode's release date current, which orders podcasts on
+        the iPod."""
+        numbered = 0
+        for ep in feed_episodes:
+            row = self.lib.podcast_episode_by_guid(show_id, ep["guid"])
+            if not row or row["track_id"] is None:
+                continue
+            number = podcast.episode_number(ep)
+            if row["episode_nr"] is not None or not number:
+                if ep.get("pub_date") and ep["pub_date"] != row["pub_date"]:
+                    self.lib.set_podcast_episode_details(row["id"], row["episode_nr"], ep["pub_date"])
+                continue
+            tracks = self.lib.tracks_by_ids([row["track_id"]])
+            if not tracks:
+                continue
+            track = tracks[0]
+            if track["track_nr"] != number:
+                changes = {"track_nr": number, "track_total": None}
+                if tagwriter.can_write_track_info(track["filepath"]):
+                    tagwriter.write_track_tags(track["filepath"], changes)
+                self.lib.update_track_fields(track["id"], changes)
+                numbered += 1
+            self.lib.set_podcast_episode_details(row["id"], number, ep.get("pub_date"))
+        if numbered:
+            applog.log(f"PODCAST: numbered {numbered} downloaded episode(s) of show {show_id}")
+        return numbered
 
     def _download_new_podcast_episodes(self, shows, silent=False):
         """The standalone entry point (after subscribing, or Settings
@@ -7992,8 +8115,14 @@ class MainApp(tk.Tk):
                         items.append(("dbid", dbid_by_track[tid]))
                 playlist_sets.append((name, items))
 
+        # Songs already on the iPod whose track/disc numbers (or, for an
+        # episode, release date) changed here, e.g. from the album
+        # editor's internet lookup or a podcast feed's episode numbers,
+        # are brought up to date there too, so they stay in order.
+        release_times, number_fixes = self._device_number_fixes(rows)
+
         if already_there:
-            if not rows and not playlist_sets:
+            if not rows and not playlist_sets and not number_fixes:
                 if not silent:
                     messagebox.showinfo(
                         "Already on iPod",
@@ -8020,7 +8149,8 @@ class MainApp(tk.Tk):
                 added, errors, art_notes, cancelled, links = ipod_backend.sync_tracks(
                     self.ipod_mountpoint, rows, playlist_names_by_track_id,
                     on_progress=on_progress, handle=self._active_sync_handle,
-                    playlist_sets=playlist_sets,
+                    playlist_sets=playlist_sets, release_times=release_times,
+                    number_fixes=number_fixes,
                 )
                 self.lib.add_ipod_links(links, how="sync")
                 self.work_queue.put(("sync_done", (added, errors, art_notes, cancelled, len(already_there))))
@@ -8044,6 +8174,34 @@ class MainApp(tk.Tk):
                 ))
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _device_number_fixes(self, rows):
+        """For a sync: (release_times, number_fixes). release_times is
+        {track_id: release time} for the podcast episodes being copied
+        (rows); number_fixes lists [(dbid, numbers)] for songs already on
+        the iPod whose numbers there differ from the library's (see
+        ipod_backend.device_numbers)."""
+        linked = {}
+        for t in self.device_tracks or []:
+            tid = self.device_track_links.get(str(t["dbid"]))
+            if tid is not None:
+                linked[t["dbid"]] = (tid, t)
+        library_rows = {r["id"]: r for r in self.lib.tracks_by_ids(list({tid for tid, _t in linked.values()}))}
+        podcast_ids = [r["id"] for r in list(rows) + list(library_rows.values())
+                       if (r["genre"] or "") == "Podcast"]
+        release_times = self.lib.podcast_release_times(podcast_ids) if podcast_ids else {}
+        fixes = []
+        for dbid, (tid, dev) in linked.items():
+            row = library_rows.get(tid)
+            if row is None:
+                continue
+            numbers = ipod_backend.device_numbers(row, release_times.get(tid))
+            if (numbers[0] != (dev.get("track_nr") or 0) or numbers[2] != (dev.get("cd_nr") or 0)
+                    or (numbers[4] and numbers[4] != (dev.get("time_released") or 0))):
+                fixes.append((dbid, numbers))
+        if fixes:
+            applog.log(f"SYNC: updating track numbers of {len(fixes)} song(s) already on the iPod")
+        return release_times, fixes
 
     def _update_cancel_button_state(self):
         """The Cancel button reflects whatever's actually cancellable
@@ -8770,6 +8928,9 @@ class MainApp(tk.Tk):
                 elif kind == "album_art_downloaded":
                     data, art_preview_label = payload
                     self._set_preview_image_from_bytes(art_preview_label, data)
+
+                elif kind == "main_call":
+                    payload()
 
                 elif kind == "album_search_button_reset":
                     button = payload

@@ -24,7 +24,12 @@
  *   TRACK<TAB>filepath<TAB>title<TAB>artist<TAB>album<TAB>genre<TAB>composer
  *         <TAB>track_nr<TAB>track_total<TAB>year<TAB>duration_ms<TAB>bitrate
  *         <TAB>samplerate<TAB>size_bytes<TAB>filetype<TAB>playlists(csv)
- *         <TAB>artwork_image_path(optional, empty if none)
+ *         <TAB>artwork_image_path(optional, empty if none)<TAB>is_vbr
+ *         <TAB>cd_nr<TAB>cd_total<TAB>time_released(unix seconds; podcasts)
+ *   NUMBERS<TAB>track_dbid<TAB>track_nr<TAB>track_total<TAB>cd_nr<TAB>cd_total
+ *         <TAB>time_released - brings a song or episode already on the
+ *         iPod up to date with its numbers (and an episode with its
+ *         release date), so it sorts in order on the device
  *   VIDEO<TAB>filepath<TAB>title<TAB>duration_ms<TAB>size_bytes<TAB>kind
  *         <TAB>show_name(tvshow only)<TAB>season_nr(tvshow only)
  *         <TAB>episode_nr(tvshow only)
@@ -51,6 +56,7 @@
  *   TRACKROW<TAB>dbid<TAB>title<TAB>artist<TAB>album<TAB>duration_ms
  *         <TAB>size_bytes<TAB>mediatype<TAB>tvshow<TAB>season_nr<TAB>episode_nr
  *         <TAB>playcount<TAB>time_played(unix seconds, 0 = never)
+ *         <TAB>genre<TAB>track_nr<TAB>year<TAB>cd_nr<TAB>time_released
  *         (playcount is the iPod's running total - libgpod has already
  *         folded in the device's "Play Counts" file of plays since the
  *         last sync by the time itdb_parse returns; the Python side
@@ -238,6 +244,66 @@ static int fix_podcasts_synced_as_music(Itdb_iTunesDB *itdb) {
     return fixed;
 }
 
+/* Podcasts playlist order: by show, then episode number (numbered
+   episodes first), then release date. The iPod's own Podcasts menu
+   orders a show's episodes by release date; this keeps the playlist
+   itself in episode order too. */
+static gint compare_episodes(gconstpointer a, gconstpointer b) {
+    const Itdb_Track *x = a, *y = b;
+    gint c = g_strcmp0(x->album, y->album);
+    if (c) return c;
+    if ((x->track_nr == 0) != (y->track_nr == 0)) return x->track_nr == 0 ? 1 : -1;
+    if (x->track_nr != y->track_nr) return x->track_nr < y->track_nr ? -1 : 1;
+    if (x->time_released != y->time_released) return x->time_released < y->time_released ? -1 : 1;
+    return g_strcmp0(x->title, y->title);
+}
+
+static void sort_podcasts_playlist(Itdb_iTunesDB *itdb) {
+    Itdb_Playlist *pc = itdb_playlist_podcasts(itdb);
+    if (pc && pc->members)
+        pc->members = g_list_sort(pc->members, compare_episodes);
+}
+
+/* NUMBERS lines of a sync manifest: track/disc numbers (and, for an
+   episode, its release date) for songs already on the iPod. Returns
+   how many tracks changed. */
+static int apply_numbers(Itdb_iTunesDB *itdb, const char *manifest_path) {
+    FILE *fp = fopen(manifest_path, "r");
+    if (!fp) return 0;
+    GHashTable *by_dbid = g_hash_table_new(g_int64_hash, g_int64_equal);
+    for (GList *l = itdb->tracks; l; l = l->next) {
+        Itdb_Track *t = l->data;
+        g_hash_table_insert(by_dbid, &t->dbid, t);
+    }
+    int changed = 0;
+    char line[MAX_LINE];
+    while (fgets(line, sizeof(line), fp)) {
+        if (strncmp(line, "NUMBERS\t", 8) != 0) continue;
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        split_line(line);
+        if (nfields < 7) continue;
+        gint64 dbid = (gint64) g_ascii_strtoull(fields[1], NULL, 10);
+        Itdb_Track *t = g_hash_table_lookup(by_dbid, &dbid);
+        if (!t) continue;
+        gint track_nr = parse_int(fields[2], 0), tracks = parse_int(fields[3], 0);
+        gint cd_nr = parse_int(fields[4], 0), cds = parse_int(fields[5], 0);
+        time_t released = (time_t) g_ascii_strtoll(fields[6], NULL, 10);
+        if (t->track_nr != track_nr || t->tracks != tracks || t->cd_nr != cd_nr || t->cds != cds
+                || (released > 0 && t->time_released != released)) {
+            t->track_nr = track_nr;
+            t->tracks = tracks;
+            t->cd_nr = cd_nr;
+            t->cds = cds;
+            if (released > 0) t->time_released = released;
+            changed++;
+        }
+    }
+    fclose(fp);
+    g_hash_table_destroy(by_dbid);
+    return changed;
+}
+
 /* ---- SysInfoExtended files libgpod can't use --------------------------
 
    libgpod picks the iTunesDB checksum from SysInfoExtended's DBVersion
@@ -371,7 +437,7 @@ static int cmd_list(const char *mountpoint) {
 
     for (GList *it = itdb->tracks; it != NULL; it = it->next) {
         Itdb_Track *t = (Itdb_Track *) it->data;
-        printf("TRACKROW\t%" G_GUINT64_FORMAT "\t%s\t%s\t%s\t%d\t%u\t%u\t%s\t%u\t%u\t%u\t%lld\t%s\t%d\t%d\n",
+        printf("TRACKROW\t%" G_GUINT64_FORMAT "\t%s\t%s\t%s\t%d\t%u\t%u\t%s\t%u\t%u\t%u\t%lld\t%s\t%d\t%d\t%d\t%lld\n",
                t->dbid,
                t->title ? t->title : "",
                t->artist ? t->artist : "",
@@ -386,7 +452,9 @@ static int cmd_list(const char *mountpoint) {
                (long long) t->time_played,
                t->genre ? t->genre : "",
                t->track_nr,
-               t->year);
+               t->year,
+               t->cd_nr,
+               (long long) t->time_released);
     }
 
     for (GList *it = itdb->playlists; it != NULL; it = it->next) {
@@ -692,7 +760,8 @@ static int cmd_sync(const char *mountpoint, const char *manifest_path) {
            [8]=track_total, [9]=year, [10]=duration_ms, [11]=bitrate,
            [12]=samplerate, [13]=size_bytes, [14]=filetype,
            [15]=playlists csv (optional), [16]=artwork image path (optional),
-           [17]=is_vbr ("1"/"0", optional, defaults to CBR) */
+           [17]=is_vbr ("1"/"0", optional, defaults to CBR),
+           [18]=cd_nr, [19]=cd_total, [20]=time_released (optional) */
         if (nfields < 15) continue;
 
         const char *filepath = fields[1];
@@ -717,6 +786,14 @@ static int cmd_sync(const char *mountpoint, const char *manifest_path) {
         track->size = (guint32) parse_int(fields[13], 0);
         track->filetype = dup_or_null(fields[14]);
         track->mediatype = ITDB_MEDIATYPE_AUDIO;
+        if (nfields >= 20) {
+            track->cd_nr = parse_int(fields[18], 0);
+            track->cds = parse_int(fields[19], 0);
+        }
+        if (nfields >= 21) {
+            time_t released = (time_t) g_ascii_strtoll(fields[20], NULL, 10);
+            if (released > 0) track->time_released = released;
+        }
 
         /* type1/type2 tell the iPod's firmware how to compute the seek
            table. Getting this wrong - specifically, marking a VBR MP3 as
@@ -787,6 +864,12 @@ static int cmd_sync(const char *mountpoint, const char *manifest_path) {
     fclose(fp);
     if (!g_cancel_requested)
         apply_playlist_sets(itdb, manifest_path, added_tracks, added_sources);
+    int renumbered = apply_numbers(itdb, manifest_path);
+    if (renumbered > 0) {
+        printf("INFO\trenumbered\t%d\n", renumbered);
+        fflush(stdout);
+    }
+    sort_podcasts_playlist(itdb);
 
     if (!itdb_write(itdb, &error)) {
         printf("ERROR\tfailed to write iTunesDB: %s\n",

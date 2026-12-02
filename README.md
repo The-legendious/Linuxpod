@@ -76,7 +76,7 @@ Supported music formats are MP3, M4A/AAC, M4B, FLAC, Ogg, WAV and AIFF. Cover ar
 - **Gear button:** opens Settings.
 - **iPod panel:** at the bottom of the sidebar. It shows the connected iPod and its storage, with the Sync and Eject buttons.
 
-Click any column heading to sort by it. Songs start sorted by title. The **#** column is the track number, and **Plays** and **Last Played** come from your iPod (see [play counts](#playlists-and-play-counts)).
+Click any column heading to sort by it. Songs start in album order: each album's songs together, by disc and track number, with unnumbered songs at the end. Clicking **#** puts them back in that order. The **#** column is the track number, and **Plays** and **Last Played** come from your iPod (see [play counts](#playlists-and-play-counts)).
 
 The Albums view shows a grid of covers. Double-click an album to see its songs.
 
@@ -123,7 +123,7 @@ The app only ever removes the exact copies it knows belong to those songs. Songs
 ## Editing song and album info
 
 - **Get Info:** right-click a song and choose **Get Info…**, or press Ctrl+I. You can edit the title, artist, album, album artist, composer, genre, year, track and disc numbers, and artwork. Select several songs to change them together. Fields marked *Mixed* are left alone unless you type in them.
-- **Edit Album Info:** right-click an album and choose **Edit Album Info…** to change the album name, artist, genre, year and cover for all its songs at once. **Search Internet for Album Info…** looks the album up on the iTunes Store and fills in the details and cover. The **Track numbers** list sets the order of the album's songs. Blank numbers are filled in from titles like "(01) - Song", so check them before saving.
+- **Edit Album Info:** right-click an album and choose **Edit Album Info…** to change the album name, artist, genre, year and cover for all its songs at once. **Search Internet for Album Info…** looks the album up on the iTunes Store and fills in the details and cover, plus the track number (and disc number) of every song it can match by title. Numbers a song already has are kept. The **Track numbers** list sets the order of the album's songs. Blank numbers it can't look up are filled in from titles like "(01) - Song", so check them before saving. The numbers go onto the iPod too, so the album plays in order there.
 
 Changes are saved into the music files themselves, so a Refresh Library keeps them. If the iPod is connected, the copies on it are updated too.
 
@@ -148,7 +148,7 @@ Switch to the **Photos** tab and use **Add Photo Folder…**. You can give the f
 
 ## Podcasts
 
-Switch to the **Podcasts** tab and use **File → Add Podcast from URL…** with the show's feed address. New episodes download automatically. On the iPod, episodes go in the Podcasts menu and remember where you stopped.
+Switch to the **Podcasts** tab and use **File → Add Podcast from URL…** with the show's feed address. New episodes download automatically. Each episode gets its episode number from the feed (or from a title like "Episode 12" or "#12"), and the show's episodes are listed in that order. Change a number with **Get Info**. On the iPod, episodes go in the Podcasts menu with their episode numbers and release dates, and remember where you stopped. The iPod itself lists a show's episodes newest first, by release date.
 
 ## iPod tools
 

@@ -190,6 +190,28 @@ def fetch_feed(feed_url: str, timeout=20) -> dict:
     }
 
 
+_TITLE_EPISODE_RES = [
+    re.compile(r"\b(?:episode|ep)\.?\s*#?\s*(\d{1,4})\b", re.IGNORECASE),
+    re.compile(r"(?:^|\s|\()#(\d{1,4})\b"),
+    re.compile(r"^\s*(\d{1,4})\s*[:.\-\u2013\u2014|]\s+\S"),
+]
+
+
+def episode_number_from_title(title):
+    """"Episode 42: ...", "Ep. 42", "#42 - ..." or "42: ..." -> 42, else None."""
+    for rx in _TITLE_EPISODE_RES:
+        m = rx.search(title or "")
+        if m and int(m.group(1)) > 0:
+            return int(m.group(1))
+    return None
+
+
+def episode_number(ep):
+    """An episode's number: the feed's own <itunes:episode>, or else
+    one in its title."""
+    return ep.get("episode_nr") or episode_number_from_title(ep.get("title"))
+
+
 _EXT_BY_MIME = {
     "audio/mpeg": ".mp3",
     "audio/mp3": ".mp3",

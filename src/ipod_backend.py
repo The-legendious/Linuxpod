@@ -597,6 +597,8 @@ def _parse_stream(proc, on_progress=None):
                 "genre": parts[13] if len(parts) > 13 else "",
                 "track_nr": int(parts[14]) if len(parts) > 14 and parts[14].isdigit() else 0,
                 "year": int(parts[15]) if len(parts) > 15 and parts[15].isdigit() else 0,
+                "cd_nr": int(parts[16]) if len(parts) > 16 and parts[16].isdigit() else 0,
+                "time_released": int(parts[17]) if len(parts) > 17 and parts[17].isdigit() else 0,
             })
         elif tag == "PHOTOALBUMROW" and len(parts) >= 4:
             photo_albums.append({
@@ -668,9 +670,22 @@ def _escape_field(value) -> str:
     return str(value).replace("\t", " ").replace("\n", " ")
 
 
+def device_numbers(track, released=None):
+    """(track_nr, track_total, cd_nr, cd_total, time_released) as the
+    iPod should hold them for a library track (a sqlite3.Row or dict);
+    0 means none. released is an episode's release time (unix seconds)."""
+    return (track["track_nr"] or 0, track["track_total"] or 0,
+            track["cd_nr"] or 0, track["cd_total"] or 0, int(released or 0))
+
+
 def sync_tracks(mountpoint, tracks, playlist_names_by_track_id=None, on_progress=None, handle=None,
-                playlist_sets=None):
+                playlist_sets=None, release_times=None, number_fixes=None):
     """
+    release_times: optional {track_id: unix seconds} - podcast episodes'
+            release dates, which order a show's episodes on the iPod.
+    number_fixes: optional [(dbid, device_numbers(...))] for songs
+            already on the iPod whose track/disc numbers (or release
+            date) there are out of date.
     playlist_sets: optional [(name, [("dbid", dbid) | ("path", filepath)])]
             - on-device playlists to set to exactly these songs, in order
             ("path" = one of `tracks`, copied in this same sync).
@@ -719,7 +734,12 @@ def sync_tracks(mountpoint, tracks, playlist_names_by_track_id=None, on_progress
                     _escape_field(art_path or ""),
                     "1" if t["is_vbr"] else "0",
                 ]
+                _nr, _total, cd_nr, cd_total, released = device_numbers(
+                    t, (release_times or {}).get(t["id"]))
+                fields += [str(cd_nr), str(cd_total), str(released)]
                 f.write("\t".join(fields) + "\n")
+            for dbid, numbers in number_fixes or []:
+                f.write("\t".join(["NUMBERS", str(dbid)] + [str(int(n)) for n in numbers]) + "\n")
             for name, items in playlist_sets or []:
                 f.write(f"PLSET\t{_escape_field(name)}\n")
                 for kind, value in items:

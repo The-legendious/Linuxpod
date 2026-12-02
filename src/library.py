@@ -6,6 +6,7 @@ from whatever is actually on the iPod. You scan folders into it, organize
 playlists, and then choose what to push to the device.
 """
 
+import email.utils
 import os
 
 import appdirs
@@ -197,6 +198,9 @@ CREATE TABLE IF NOT EXISTS podcast_episodes (
                                      -- but hasn't downloaded (e.g. older than the keep-count)
     title TEXT,
     pub_date TEXT,
+    episode_nr INTEGER,             -- the episode number last given to the episode's track
+                                     -- (from the feed or its title); a later change to the
+                                     -- track's own number by hand is then left alone
     UNIQUE(show_id, guid),
     FOREIGN KEY (show_id) REFERENCES podcast_shows(id) ON DELETE CASCADE,
     FOREIGN KEY (track_id) REFERENCES tracks(id) ON DELETE SET NULL
@@ -213,7 +217,33 @@ NOT_PODCAST = "(genre IS NULL OR genre != 'Podcast')"
 SPOOFIFY_LEAST = "Spoofify: Not Played Much"
 SPOOFIFY_MOST = "Spoofify: Most Played"
 # The Songs list's default order: by title, A to Z, ignoring case.
-SONG_ORDER = "title COLLATE NOCASE, artist COLLATE NOCASE, album COLLATE NOCASE"
+# Songs in album order: each album's songs together, by disc and then
+# track number (songs with no number go last, alphabetically), the
+# way the iPod lists an album.
+ALBUM_ORDER = (
+    "COALESCE(cd_nr, 1), track_nr IS NULL, track_nr, title COLLATE NOCASE"
+)
+SONG_ORDER = (
+    "COALESCE(NULLIF(albumartist, ''), artist) COLLATE NOCASE, album COLLATE NOCASE, "
+    + ALBUM_ORDER
+)
+
+
+def pub_date_timestamp(pub_date):
+    """A feed's <pubDate> ("Tue, 03 Jun 2025 08:00:00 GMT") as unix
+    seconds, or None if it's missing or unreadable."""
+    if not pub_date:
+        return None
+    try:
+        return int(email.utils.parsedate_to_datetime(pub_date.strip()).timestamp())
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+
+
+def episode_sort_key(row, released):
+    """Podcast episodes in order: by episode number (kept as the track
+    number), then by release date for any without one."""
+    return (row["track_nr"] is None, row["track_nr"] or 0, released or 0, (row["title"] or "").casefold())
 
 class Library:
     """
@@ -264,6 +294,9 @@ class Library:
         podcast_show_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(podcast_shows)").fetchall()}
         if podcast_show_cols and "download_all" not in podcast_show_cols:
             self.conn.execute("ALTER TABLE podcast_shows ADD COLUMN download_all INTEGER DEFAULT 0")
+        episode_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(podcast_episodes)").fetchall()}
+        if episode_cols and "episode_nr" not in episode_cols:
+            self.conn.execute("ALTER TABLE podcast_episodes ADD COLUMN episode_nr INTEGER")
 
     # ---- tracks -----------------------------------------------------
 
@@ -819,11 +852,33 @@ class Library:
 
     def tracks_by_album(self, album, artist):
         with self._lock:
-            return self.conn.execute(
+            rows = self.conn.execute(
                 "SELECT * FROM tracks WHERE album IS ? AND artist IS ? "
-                "ORDER BY cd_nr, track_nr",
+                f"ORDER BY {ALBUM_ORDER}",
                 (album, artist),
             ).fetchall()
+        if rows and all((r["genre"] or "") == "Podcast" for r in rows):
+            released = self.podcast_release_times([r["id"] for r in rows])
+            rows.sort(key=lambda r: episode_sort_key(r, released.get(r["id"])))
+        return rows
+
+    def podcast_release_times(self, track_ids):
+        """{track id: release time (unix seconds)} for downloaded
+        podcast episodes, from their feed's <pubDate>."""
+        ids = [int(i) for i in track_ids]
+        result = {}
+        with self._lock:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                marks = ",".join("?" * len(chunk))
+                for row in self.conn.execute(
+                    f"SELECT track_id, pub_date FROM podcast_episodes WHERE track_id IN ({marks})",
+                    chunk,
+                ).fetchall():
+                    ts = pub_date_timestamp(row["pub_date"])
+                    if ts:
+                        result[row["track_id"]] = ts
+        return result
 
     def all_genres(self):
         """Distinct, non-empty genres already present in the library,
@@ -859,14 +914,15 @@ class Library:
     def tracks_by_artist(self, artist):
         with self._lock:
             return self.conn.execute(
-                f"SELECT * FROM tracks WHERE artist IS ? AND {NOT_PODCAST} ORDER BY album, cd_nr, track_nr",
+                f"SELECT * FROM tracks WHERE artist IS ? AND {NOT_PODCAST} "
+                f"ORDER BY album COLLATE NOCASE, {ALBUM_ORDER}",
                 (artist,),
             ).fetchall()
 
     def tracks_by_genre(self, genre):
         with self._lock:
             return self.conn.execute(
-                "SELECT * FROM tracks WHERE genre IS ? ORDER BY artist, album, cd_nr, track_nr",
+                f"SELECT * FROM tracks WHERE genre IS ? ORDER BY {SONG_ORDER}",
                 (genre,),
             ).fetchall()
 
@@ -1335,7 +1391,8 @@ class Library:
                 (show_id, guid),
             ).fetchone()
 
-    def record_podcast_episode(self, show_id: int, guid: str, title: str, pub_date: str, track_id: int):
+    def record_podcast_episode(self, show_id: int, guid: str, title: str, pub_date: str, track_id: int,
+                               episode_nr=None):
         """Called once an episode has actually been downloaded and
         added to the tracks table (track_id) - this is what lets a
         later refresh recognize "already got this one" purely from the
@@ -1344,8 +1401,18 @@ class Library:
         with self._lock:
             self.conn.execute(
                 "INSERT OR REPLACE INTO podcast_episodes "
-                "(show_id, guid, track_id, title, pub_date) VALUES (?, ?, ?, ?, ?)",
-                (show_id, guid, track_id, title, pub_date),
+                "(show_id, guid, track_id, title, pub_date, episode_nr) VALUES (?, ?, ?, ?, ?, ?)",
+                (show_id, guid, track_id, title, pub_date, episode_nr),
+            )
+            self.conn.commit()
+
+    def set_podcast_episode_details(self, episode_id: int, episode_nr, pub_date):
+        """Remembers the episode number given to an episode's track (see
+        podcast_episodes.episode_nr) and its feed's current pubDate."""
+        with self._lock:
+            self.conn.execute(
+                "UPDATE podcast_episodes SET episode_nr = ?, pub_date = COALESCE(?, pub_date) WHERE id = ?",
+                (episode_nr, pub_date, episode_id),
             )
             self.conn.commit()
 
