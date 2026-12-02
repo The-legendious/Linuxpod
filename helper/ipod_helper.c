@@ -486,13 +486,31 @@ static void apply_playlist_sets(Itdb_iTunesDB *itdb, const char *manifest_path,
     }
 }
 
-/* A freshly restored or reformatted iPod can have an empty
+/* A freshly restored, reformatted or wiped iPod can have an empty
    iPod_Control/Music (or none at all). libgpod copies each song into a
    random F00..Fnn folder there and fails with "No 'F..' directories
    found" when none exist, so create the set this model expects (as
    iTunes would) before copying anything. An iPod that already has some
    F folders is left as it is. */
 static void ensure_music_dirs(Itdb_iTunesDB *itdb, const char *mountpoint) {
+    /* A wiped iPod can also be missing iPod_Control/iTunes, where the
+       song database (iTunesDB) is written; without it the write fails
+       with "iTunes directory not found". */
+    gchar *itunes_dir = itdb_get_itunes_dir(mountpoint);
+    if (!itunes_dir) {
+        gchar *control_dir = itdb_get_control_dir(mountpoint);
+        if (control_dir) {
+            itunes_dir = g_build_filename(control_dir, "iTunes", NULL);
+            if (g_mkdir_with_parents(itunes_dir, 0755) == 0) {
+                printf("INFO\titunes_dir_created\tThe iPod had no iTunes folder, so a new "
+                       "empty song database will be made\n");
+                fflush(stdout);
+            }
+            g_free(control_dir);
+        }
+    }
+    g_free(itunes_dir);
+
     gchar *music_dir = itdb_get_music_dir(mountpoint);
     if (!music_dir) {
         gchar *control_dir = itdb_get_control_dir(mountpoint);
@@ -588,7 +606,9 @@ static int cmd_sync(const char *mountpoint, const char *manifest_path) {
         g_free(artwork_dir);
     }
 
-    Itdb_Playlist *mpl = itdb_playlist_mpl(itdb);
+    /* A brand new database has no playlists at all, and
+       itdb_playlist_mpl() complains (CRITICAL) on an empty list. */
+    Itdb_Playlist *mpl = itdb->playlists ? itdb_playlist_mpl(itdb) : NULL;
     if (!mpl) {
         mpl = itdb_playlist_new("iPod", FALSE);
         itdb_playlist_set_mpl(mpl);
