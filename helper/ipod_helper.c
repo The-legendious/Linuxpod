@@ -486,6 +486,55 @@ static void apply_playlist_sets(Itdb_iTunesDB *itdb, const char *manifest_path,
     }
 }
 
+/* A freshly restored or reformatted iPod can have an empty
+   iPod_Control/Music (or none at all). libgpod copies each song into a
+   random F00..Fnn folder there and fails with "No 'F..' directories
+   found" when none exist, so create the set this model expects (as
+   iTunes would) before copying anything. An iPod that already has some
+   F folders is left as it is. */
+static void ensure_music_dirs(Itdb_iTunesDB *itdb, const char *mountpoint) {
+    gchar *music_dir = itdb_get_music_dir(mountpoint);
+    if (!music_dir) {
+        gchar *control_dir = itdb_get_control_dir(mountpoint);
+        if (!control_dir) return;   /* not an iPod we can write to */
+        music_dir = g_build_filename(control_dir, "Music", NULL);
+        g_free(control_dir);
+        if (g_mkdir_with_parents(music_dir, 0755) != 0) {
+            g_free(music_dir);
+            return;
+        }
+    }
+
+    GDir *d = g_dir_open(music_dir, 0, NULL);
+    if (d) {
+        const gchar *name;
+        while ((name = g_dir_read_name(d))) {
+            if (strlen(name) == 3 && g_ascii_toupper(name[0]) == 'F' &&
+                g_ascii_isdigit(name[1]) && g_ascii_isdigit(name[2])) {
+                g_dir_close(d);
+                g_free(music_dir);
+                return;            /* already has F folders */
+            }
+        }
+        g_dir_close(d);
+    }
+
+    int count = itdb_musicdirs_number(itdb);
+    if (count <= 0 || count > 100) count = 50;
+    int made = 0;
+    for (int i = 0; i < count; i++) {
+        gchar *sub = g_strdup_printf("F%02d", i);
+        gchar *path = g_build_filename(music_dir, sub, NULL);
+        if (g_mkdir_with_parents(path, 0755) == 0) made++;
+        g_free(path);
+        g_free(sub);
+    }
+    printf("INFO\tmusic_dirs_created\t%d\tThe iPod had no song folders, so "
+           "F00-F%02d were created\n", made, count - 1);
+    fflush(stdout);
+    g_free(music_dir);
+}
+
 static int cmd_sync(const char *mountpoint, const char *manifest_path) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -506,6 +555,7 @@ static int cmd_sync(const char *mountpoint, const char *manifest_path) {
        itdb_parse() usually already does this, but we do it explicitly
        too (harmless if repeated), including for a brand new database. */
     itdb_device_read_sysinfo(itdb->device);
+    ensure_music_dirs(itdb, mountpoint);
 
     /* Real diagnostic, not another guess: report what libgpod actually
        thinks this device is, so a failure can be diagnosed from real
