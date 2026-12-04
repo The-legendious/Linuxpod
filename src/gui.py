@@ -2686,24 +2686,24 @@ class MainApp(tk.Tk):
 
         canvas = tk.Canvas(grid_row, highlightthickness=0)
         vsb = ttk.Scrollbar(grid_row, orient="vertical", command=canvas.yview)
-        canvas.configure(yscrollcommand=vsb.set)
+
+        def on_view_changed(first, last):
+            vsb.set(first, last)
+            self._schedule_photo_tile_update()
+
+        canvas.configure(yscrollcommand=on_view_changed)
         canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         vsb.pack(side=tk.LEFT, fill=tk.Y)
 
         self.photo_grid_canvas = canvas
         self._default_photo_canvas_bg = canvas.cget("bg")
-        self.photo_grid_inner = ttk.Frame(canvas)
-        self._photo_grid_window = canvas.create_window((0, 0), window=self.photo_grid_inner, anchor="nw")
 
-        def on_inner_configure(_event=None):
-            canvas.configure(scrollregion=canvas.bbox("all"))
-
-        def on_canvas_configure(event):
-            canvas.itemconfig(self._photo_grid_window, width=event.width)
-            self._reflow_photo_grid()
-
-        self.photo_grid_inner.bind("<Configure>", on_inner_configure)
-        canvas.bind("<Configure>", on_canvas_configure)
+        # The photo grid only builds tiles for the rows on screen (plus a
+        # few either side) and places them straight on the canvas. It used
+        # to put every photo in one tall frame instead, and a few thousand
+        # photos made that frame taller than X11 allows (65535px), which
+        # crashed the app with "BadValue ... X_CreatePixmap".
+        canvas.bind("<Configure>", lambda e: self._layout_photo_grid())
 
         def on_mousewheel(event):
             # X11 reports the wheel as Button-4 (up) / Button-5 (down)
@@ -2731,39 +2731,102 @@ class MainApp(tk.Tk):
         canvas.bind("<Control-A>", self.select_all_tracks)
 
         self._photo_rows = []
-        self._photo_tile_frames = []
-        self._photo_tile_frames_by_id = {}
+        self._photo_tiles = {}          # row index -> (tile, canvas item) for tiles on screen
+        self._photo_tile_frames_by_id = {}   # photo_id -> tile, on-screen tiles only
+        self._photo_grid_columns = 0
+        self._photo_tile_update_job = None
+        self._photo_rows_have_albums = False
+        self._photo_album_line_h = None
         self._selected_photos = set()   # {photo_id, ...}
         self._photo_photo_cache = {}    # photo_id -> ImageTk.PhotoImage (must keep a ref)
 
     def _populate_photo_grid(self, rows):
-        for child in self.photo_grid_inner.winfo_children():
-            child.destroy()
+        self._clear_photo_tiles()
         self._photo_rows = rows
-        self._photo_tile_frames = []
-        self._photo_tile_frames_by_id = {}
+        self._photo_rows_have_albums = any(
+            r["album_name"] for r in rows if "album_name" in r.keys()
+        )
         # Durable sync profile, same reasoning as the album/video grids.
         if self._device_view_active:
             marked = self.lib.all_marked_for_sync("photo")
             self._selected_photos = {int(p) for p in marked if p.isdigit()}
         else:
             self._selected_photos = set()
+        self.photo_grid_canvas.yview_moveto(0)
+        self._layout_photo_grid()
 
-        for row in rows:
-            frame = self._make_photo_tile(self.photo_grid_inner, row)
-            self._photo_tile_frames.append(frame)
-        self._reflow_photo_grid()
+    def _clear_photo_tiles(self):
+        for tile, item in self._photo_tiles.values():
+            self.photo_grid_canvas.delete(item)
+            tile.destroy()
+        self._photo_tiles = {}
+        self._photo_tile_frames_by_id = {}
 
-    def _reflow_photo_grid(self):
+    def _photo_cell_size(self):
+        """(width, height) of one grid cell, tile plus its 3px margin on
+        each side. Tiles are a fixed size so the grid's total height can
+        be worked out without building them."""
+        tile_w = self.PHOTO_TILE_WIDTH - 6
+        tile_h = self.PHOTO_THUMB_SIZE[1] + 12   # 3px ring + 3px pad, top and bottom
+        if self._photo_rows_have_albums:
+            if self._photo_album_line_h is None:
+                self._photo_album_line_h = tkfont.Font(family=apple_style.FAMILY, size=8).metrics("linespace")
+            tile_h += 2 * self._photo_album_line_h + 3
+        return tile_w + 6, tile_h + 6
+
+    def _layout_photo_grid(self):
         try:
-            canvas_width = self.photo_grid_canvas.winfo_width() or 900
-            columns = max(1, canvas_width // self.PHOTO_TILE_WIDTH)
-            # No column weight - see _reflow_video_grid for why: it
-            # keeps tiles packed from the left instead of stretched out
-            # across any leftover canvas width.
-            for i, frame in enumerate(self._photo_tile_frames):
-                r, c = divmod(i, columns)
-                frame.grid(row=r, column=c, padx=3, pady=3, sticky="nw")
+            canvas = self.photo_grid_canvas
+            canvas_width = canvas.winfo_width()
+            if canvas_width <= 1:
+                canvas_width = 900
+            cell_w, cell_h = self._photo_cell_size()
+            columns = max(1, canvas_width // cell_w)
+            if columns != self._photo_grid_columns or cell_h != getattr(self, "_photo_cell_h", None):
+                # Positions all change, so start the on-screen tiles over.
+                self._clear_photo_tiles()
+                self._photo_grid_columns = columns
+                self._photo_cell_h = cell_h
+            rows = -(-len(self._photo_rows) // columns)
+            canvas.configure(scrollregion=(0, 0, canvas_width, max(rows * cell_h, 1)))
+            self._update_visible_photo_tiles()
+        except Exception:
+            self._show_error_with_traceback("Photo grid failed to lay out")
+
+    def _schedule_photo_tile_update(self):
+        if self._photo_tile_update_job is None:
+            self._photo_tile_update_job = self.after_idle(self._update_visible_photo_tiles)
+
+    def _update_visible_photo_tiles(self):
+        """Builds the tiles for the rows now in view and drops the ones
+        that have scrolled well out of it."""
+        self._photo_tile_update_job = None
+        try:
+            canvas = self.photo_grid_canvas
+            columns = self._photo_grid_columns
+            if not columns or not self._photo_rows:
+                return
+            cell_w, cell_h = self._photo_cell_size()
+            top = canvas.canvasy(0)
+            bottom = canvas.canvasy(max(canvas.winfo_height(), 1))
+            first_row = max(0, int(top // cell_h) - 2)
+            last_row = int(bottom // cell_h) + 2
+            wanted = range(first_row * columns, min(len(self._photo_rows), (last_row + 1) * columns))
+
+            for index in [i for i in self._photo_tiles if i not in wanted]:
+                tile, item = self._photo_tiles.pop(index)
+                self._photo_tile_frames_by_id.pop(self._photo_rows[index]["id"], None)
+                canvas.delete(item)
+                tile.destroy()
+
+            for index in wanted:
+                if index in self._photo_tiles:
+                    continue
+                row = self._photo_rows[index]
+                tile = self._make_photo_tile(canvas, row, cell_w - 6, cell_h - 6)
+                r, c = divmod(index, columns)
+                item = canvas.create_window(c * cell_w + 3, r * cell_h + 3, window=tile, anchor="nw")
+                self._photo_tiles[index] = (tile, item)
         except Exception:
             self._show_error_with_traceback("Photo grid failed to lay out")
 
@@ -2787,15 +2850,12 @@ class MainApp(tk.Tk):
                 pass
         return self._placeholder_photo(os.path.basename(row["filepath"]), size=max(size))
 
-    def _make_photo_tile(self, parent, row):
+    def _make_photo_tile(self, parent, row, width, height):
         photo_id = row["id"]
         selected = photo_id in self._selected_photos
-        accent = "#0a67e5"
 
-        tile = tk.Frame(
-            parent, width=self.PHOTO_TILE_WIDTH - 10,
-            highlightthickness=3,
-        )
+        tile = tk.Frame(parent, width=width, height=height, highlightthickness=3)
+        tile.pack_propagate(False)
         self._mark_tile(tile, selected)
         if self._smooth_motion():
             tile.configure(bg=apple_style.CONTENT)
@@ -2810,7 +2870,7 @@ class MainApp(tk.Tk):
         album_name = row["album_name"] if "album_name" in row.keys() else None
         if album_name:
             album_label = ttk.Label(
-                tile, text=album_name, wraplength=self.PHOTO_TILE_WIDTH - 16,
+                tile, text=album_name, wraplength=width - 12,
                 justify=tk.CENTER, foreground="#666666", font=(apple_style.FAMILY, 8),
             )
             album_label.pack(pady=(0, 3))
@@ -3702,7 +3762,7 @@ class MainApp(tk.Tk):
                 self.ipod_info_frame, self.ipod_info_inner,
                 self.placeholder_frame, self.placeholder_inner,
                 self.video_list_frame, self.video_grid_inner,
-                self.photo_list_frame, self.photo_grid_inner, self.device_photo_albums_frame,
+                self.photo_list_frame, self.device_photo_albums_frame,
                 self.playlist_list_frame)
 
     def _apply_theme(self, enabled):
@@ -4285,7 +4345,7 @@ class MainApp(tk.Tk):
             text = plural(n, "show" if self.library_mode == "tvshows" and
                           self._tvshow_grid_level == "shows" else "video")
         elif mode == "photos":
-            text = plural(len(self._photo_tile_frames_by_id), "photo")
+            text = plural(len(self._photo_rows), "photo")
         elif mode == "artists":
             text = plural(len(self.artist_tree.get_children()), "artist")
         elif mode == "genres":
@@ -4765,6 +4825,8 @@ class MainApp(tk.Tk):
         nudged every tile after it."""
         if selected:
             ring = "#0a67e5"
+        elif isinstance(tile.master, tk.Canvas):
+            ring = tile.master.cget("background")
         else:
             parent = tile.master
             try:
@@ -6262,7 +6324,7 @@ class MainApp(tk.Tk):
             self._persist_video_marks()
             return "break"
         if self.current_view == self.VIEW_PHOTOS:
-            self._selected_photos = set(self._photo_tile_frames_by_id.keys())
+            self._selected_photos = {row["id"] for row in self._photo_rows}
             self._refresh_photo_tile_selection_borders()
             n = len(self._selected_photos)
             if n:
