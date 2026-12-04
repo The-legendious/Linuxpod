@@ -9,6 +9,7 @@ anything that isn't iPod-playable when you try to sync it.
 """
 
 import os
+import re
 
 try:
     import mutagen
@@ -65,6 +66,30 @@ def _total(value):
     if value is None or "/" not in str(value):
         return None
     return _to_int(str(value).split("/", 1)[1])
+
+
+# A track number at the start of a file name, for songs whose tags have
+# none: "01 - Title", "22a - Title", "3. Title", "1-05 - Title" (disc 1,
+# track 5) or "07 Title". The separator must be followed by a space, so
+# a title that starts with a number, like "3-E" or "99 Luftballons",
+# isn't mistaken for one.
+_FILENAME_NUMBER = re.compile(
+    r"^(?:(?P<disc>\d)-(?=\d{2}\b))?(?P<track>\d{1,3})[a-z]?"
+    r"(?:\s*[-.)_]\s+|(?<=^0\d)\s+|(?<=-\d\d)\s+)"
+)
+
+
+def track_number_from_filename(filepath):
+    """(disc, track) read from the start of a file name, either None."""
+    name = os.path.splitext(os.path.basename(filepath))[0]
+    m = _FILENAME_NUMBER.match(name)
+    if not m:
+        return None, None
+    track = int(m.group("track"))
+    if track == 0:
+        return None, None
+    disc = int(m.group("disc")) if m.group("disc") else None
+    return disc, track
 
 
 def read_tags(filepath: str) -> dict:
@@ -126,6 +151,13 @@ def read_tags(filepath: str) -> dict:
 
     if not meta["title"]:
         meta["title"] = os.path.splitext(os.path.basename(filepath))[0]
+
+    if meta["track_nr"] is None:
+        disc, track = track_number_from_filename(filepath)
+        if track is not None:
+            meta["track_nr"] = track
+            if meta["cd_nr"] is None and disc is not None:
+                meta["cd_nr"] = disc
 
     return meta
 
