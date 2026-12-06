@@ -113,6 +113,8 @@ Sync options, on the Summary page:
 
 Outside View Connected Device, you can also select songs anywhere and press **Sync Selected → iPod**, or drag songs or albums onto the iPod in the sidebar. **Cancel Sync** stops after the current song and keeps everything copied so far.
 
+If your iPod runs Prism OS 1.14 or newer, its own screen shows "Syncing N of M", the song being copied and a progress bar while Linuxpod syncs music, movies or photos. Nothing needs turning on. Other iPods sync exactly as before.
+
 ## Removing things from the iPod
 
 - Untick it in View Connected Device and press **Sync** or **Done**.

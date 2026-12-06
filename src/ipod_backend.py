@@ -20,6 +20,7 @@ import tempfile
 
 import applog
 import artwork
+import prism
 
 HELPER_NAMES = ("ipod_helper",)
 
@@ -668,6 +669,35 @@ def _escape_field(value) -> str:
     return str(value).replace("\t", " ").replace("\n", " ")
 
 
+def _prism_progress(mountpoint, on_progress, label_for=None):
+    """Returns (callback, reporter): callback passes each helper PROGRESS
+    line on to `on_progress` and also to the iPod's own screen when it
+    runs Prism OS (see prism.py). The caller must call reporter.finish()
+    when the sync ends. label_for(current, title) gives the line shown
+    under the count; current counts from 1 as the helper starts each item."""
+    reporter = prism.open_progress(mountpoint)
+
+    def callback(current, total, title):
+        if on_progress:
+            on_progress(current, total, title)
+        if total > 0:   # total -1 = "waiting for another helper run"
+            try:
+                label = label_for(current, title) if label_for else title
+            except Exception:
+                label = title
+            reporter.update(max(current - 1, 0), total, label, force=current == 1)
+
+    return callback, reporter
+
+
+def _prism_finish(reporter, done_count):
+    """Show the final count (the helper reports each item as it starts,
+    so the last one shown was "N-1 of N"), then hide the bar."""
+    if reporter.total:
+        reporter.update(min(done_count, reporter.total), reporter.total, force=True)
+    reporter.finish()
+
+
 def sync_tracks(mountpoint, tracks, playlist_names_by_track_id=None, on_progress=None, handle=None,
                 playlist_sets=None):
     """
@@ -689,10 +719,14 @@ def sync_tracks(mountpoint, tracks, playlist_names_by_track_id=None, on_progress
     art_tempfiles = []
     art_found_count = 0
     total_count = 0
+    labels = []   # "Title - Artist" per manifest line, for a Prism OS iPod's screen
+    reporter = None
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             for t in tracks:
                 total_count += 1
+                labels.append(" - ".join(x for x in (t["title"], t["artist"]) if x)
+                              or os.path.basename(t["filepath"]))
                 id_by_path[t["filepath"]] = t["id"]
                 playlists_csv = ",".join(playlist_names_by_track_id.get(t["id"], []))
                 art_path = artwork.extract_artwork_to_tempfile(t["filepath"])
@@ -725,6 +759,9 @@ def sync_tracks(mountpoint, tracks, playlist_names_by_track_id=None, on_progress
                 for kind, value in items:
                     f.write(f"PLITEM\t{kind}\t{value if kind == 'path' else _escape_field(value)}\n")
 
+        progress_cb, reporter = _prism_progress(
+            mountpoint, on_progress,
+            lambda current, title: labels[current - 1] if 0 < current <= len(labels) else title)
         proc = _run_helper(["sync", mountpoint, manifest_path])
         if handle is not None:
             handle.proc = proc
@@ -732,7 +769,9 @@ def sync_tracks(mountpoint, tracks, playlist_names_by_track_id=None, on_progress
                 # cancel() was called before the process even existed -
                 # apply it now that it does.
                 handle.cancel()
-        _tracks, _playlists, done_count, errors, notes, _photo_albums = _parse_stream(proc, on_progress=on_progress)
+        _tracks, _playlists, done_count, errors, notes, _photo_albums = _parse_stream(proc, on_progress=progress_cb)
+        _prism_finish(reporter, done_count)
+        reporter = None
         cancelled = any(key == "cancelled" for key, _value in notes)
         # The rollback reassurance (if the final database write failed)
         # only ever appears alongside an ERROR line, so it belongs with
@@ -758,6 +797,8 @@ def sync_tracks(mountpoint, tracks, playlist_names_by_track_id=None, on_progress
         ]
         return done_count, errors, art_notes, cancelled, links
     finally:
+        if reporter is not None:
+            reporter.finish()
         try:
             os.remove(manifest_path)
         except OSError:
@@ -787,6 +828,7 @@ def sync_videos(mountpoint, videos, on_progress=None, handle=None):
     see the VIDEO line's handling in the C helper for the exact values.
     """
     fd, manifest_path = tempfile.mkstemp(prefix="ipod_syncvideo_", suffix=".manifest")
+    reporter = None
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             for v in videos:
@@ -807,12 +849,15 @@ def sync_videos(mountpoint, videos, on_progress=None, handle=None):
                 for kind, value in items:
                     f.write(f"PLITEM\t{kind}\t{value if kind == 'path' else _escape_field(value)}\n")
 
+        progress_cb, reporter = _prism_progress(mountpoint, on_progress, None)
         proc = _run_helper(["sync", mountpoint, manifest_path])
         if handle is not None:
             handle.proc = proc
             if handle._cancel_requested:
                 handle.cancel()
-        _tracks, _playlists, done_count, errors, notes, _photo_albums = _parse_stream(proc, on_progress=on_progress)
+        _tracks, _playlists, done_count, errors, notes, _photo_albums = _parse_stream(proc, on_progress=progress_cb)
+        _prism_finish(reporter, done_count)
+        reporter = None
         cancelled = any(key == "cancelled" for key, _value in notes)
         errors = errors + [value for key, value in notes if key == "note"]
         values = dict(notes)
@@ -822,6 +867,8 @@ def sync_videos(mountpoint, videos, on_progress=None, handle=None):
         }
         return done_count, errors, cancelled, counts
     finally:
+        if reporter is not None:
+            reporter.finish()
         try:
             os.remove(manifest_path)
         except OSError:
@@ -840,6 +887,7 @@ def sync_photos(mountpoint, photos, on_progress=None, handle=None):
     database, entirely separate from music/video.
     """
     fd, manifest_path = tempfile.mkstemp(prefix="ipod_syncphoto_", suffix=".manifest")
+    reporter = None
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             for p in photos:
@@ -850,12 +898,16 @@ def sync_photos(mountpoint, photos, on_progress=None, handle=None):
                 ]
                 f.write("\t".join(fields) + "\n")
 
+        progress_cb, reporter = _prism_progress(
+            mountpoint, on_progress, lambda _current, path: os.path.basename(path))
         proc = _run_helper(["sync-photos", mountpoint, manifest_path])
         if handle is not None:
             handle.proc = proc
             if handle._cancel_requested:
                 handle.cancel()
-        _tracks, _playlists, done_count, errors, notes, _photo_albums = _parse_stream(proc, on_progress=on_progress)
+        _tracks, _playlists, done_count, errors, notes, _photo_albums = _parse_stream(proc, on_progress=progress_cb)
+        _prism_finish(reporter, done_count)
+        reporter = None
         cancelled = any(key == "cancelled" for key, _value in notes)
         errors = errors + [value for key, value in notes if key == "note"]
         values = dict(notes)
@@ -865,6 +917,8 @@ def sync_photos(mountpoint, photos, on_progress=None, handle=None):
         }
         return done_count, errors, cancelled, counts
     finally:
+        if reporter is not None:
+            reporter.finish()
         try:
             os.remove(manifest_path)
         except OSError:
